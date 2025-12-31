@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fixed Axis Art Studio</title>
+    
+    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;700&display=swap" rel="stylesheet">
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { 
+            margin: 0; background: #0a0a0a; overflow: hidden; 
+            font-family: 'Space Grotesk', sans-serif; cursor: none; 
+        }
+
+        /* 1. LAYERS */
+        /* Canvas is NOT mirrored via CSS to prevent coordinate confusion. We do math in JS. */
+        #art-canvas { position: absolute; top: 0; left: 0; z-index: 1; }
+        #ui-canvas  { position: absolute; top: 0; left: 0; z-index: 2; pointer-events: none; }
+        
+        /* Video is hidden, we don't need to see the raw feed, we see the art */
+        .input_video { display: none; }
+
+        /* 2. DEBUG CORNER (See yourself) */
+        .preview-box {
+            position: absolute; bottom: 20px; right: 20px;
+            width: 240px; height: 135px;
+            border: 2px solid #333; border-radius: 12px;
+            background: #000; z-index: 10; overflow: hidden;
+        }
+        /* We mirror the preview so it feels natural to look at */
+        .preview-canvas { width: 100%; height: 100%; transform: scaleX(-1); opacity: 0.8; }
+
+        /* 3. LOADING TEXT */
+        #status {
+            position: absolute; top: 50%; left: 50%; 
+            transform: translate(-50%, -50%); 
+            color: #555; font-size: 24px; letter-spacing: 2px;
+            animation: pulse 1s infinite; z-index: 100;
+        }
+        @keyframes pulse { 0% {opacity:0.5;} 100% {opacity:1;} }
+
+        /* 4. HELP TEXT */
+        .help-text {
+            position: absolute; bottom: 20px; left: 20px;
+            color: #444; font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="status">STARTING NEON ENGINE...</div>
+    
+    <div class="help-text">
+        👍 + 👆 <b>PINCH</b> to Draw &nbsp;&nbsp;|&nbsp;&nbsp; 
+        ✋ <b>RELEASE</b> to Hover &nbsp;&nbsp;|&nbsp;&nbsp; 
+        🙌 <b>2 HANDS</b> to Clear
+    </div>
+
+    <div class="preview-box">
+        <canvas class="preview-canvas"></canvas>
+    </div>
+
+    <video class="input_video"></video>
+    <canvas id="art-canvas"></canvas>
+    <canvas id="ui-canvas"></canvas>
+
+    <script>
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        const artCanvas = document.getElementById('art-canvas');
+        const uiCanvas = document.getElementById('ui-canvas');
+        const previewCanvas = document.querySelector('.preview-canvas');
+        
+        const artCtx = artCanvas.getContext('2d');
+        const uiCtx = uiCanvas.getContext('2d');
+        const previewCtx = previewCanvas.getContext('2d');
+        const statusEl = document.getElementById('status');
+
+        // --- FULLSCREEN SETUP ---
+        function resize() {
+            artCanvas.width = window.innerWidth;
+            artCanvas.height = window.innerHeight;
+            uiCanvas.width = window.innerWidth;
+            uiCanvas.height = window.innerHeight;
+            previewCanvas.width = 480;
+            previewCanvas.height = 270;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // --- VARIABLES ---
+        let cx = 0, cy = 0; // Current smoothed X,Y
+        let tx = 0, ty = 0; // Target raw X,Y
+        let isDrawing = false;
+        let lastX = 0, lastY = 0;
+        let hue = 0;
+        
+        // Settings
+        let currentMode = 'RAINBOW'; 
+        let hoverTimer = 0;
+        let hoverTarget = null;
+
+        // Define Menu Buttons (Left Side)
+        const buttons = [
+            { id: 'RAINBOW', color: '#fff', label: '🌈', y: 0.2 },
+            { id: 'CYAN',    color: '#00ffff', label: '💠', y: 0.35 },
+            { id: 'PINK',    color: '#ff00ff', label: '🌸', y: 0.5 },
+            { id: 'YELLOW',  color: '#ffdd00', label: '⚡', y: 0.65 },
+            { id: 'ERASE',   color: '#333', label: '🧽', y: 0.8 }
+        ];
+
+        // --- PHYSICS ---
+        // Lerp = Linear Interpolation (Smoothing)
+        const lerp = (start, end, amt) => (1 - amt) * start + amt * end;
+
+        function onResults(results) {
+            statusEl.style.display = 'none';
+            
+            // 1. Draw Small Debug Preview
+            previewCtx.clearRect(0, 0, 480, 270);
+            previewCtx.drawImage(results.image, 0, 0, 480, 270);
+            
+            // 2. Clear UI Layer (Cursors need to move)
+            uiCtx.clearRect(0, 0, uiCanvas.width, uiCanvas.height);
+
+            // 3. Draw Menu
+            drawMenu();
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                // Draw Skeleton on Preview
+                drawConnectors(previewCtx, results.multiHandLandmarks[0], HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 2});
+
+                // --- GESTURE: CLEAR SCREEN (2 Hands) ---
+                if (results.multiHandLandmarks.length === 2) {
+                    artCtx.fillStyle = "#0a0a0a";
+                    artCtx.fillRect(0,0, artCanvas.width, artCanvas.height);
+                    drawCursor(cx, cy, false, "CLEARED");
+                    return;
+                }
+
+                // --- TRACKING (1 Hand) ---
+                const lm = results.multiHandLandmarks[0];
+                const index = lm[8]; // Index Finger Tip
+                const thumb = lm[4]; // Thumb Tip
+
+                // --- CRITICAL FIX: FLIPPING THE X AXIS ---
+                // MediaPipe gives 0.0 (Left) -> 1.0 (Right).
+                // To mirror it, we do (1.0 - x).
+                tx = (1 - index.x) * window.innerWidth;
+                ty = index.y * window.innerHeight;
+
+                // Smooth Movement
+                cx = lerp(cx, tx, 0.15);
+                cy = lerp(cy, ty, 0.15);
+
+                // Check Pinch Distance (Adjusted for screen ratio)
+                // We use pixel distance. If fingers are closer than 50px, it's a pinch.
+                const dist = Math.hypot((1-index.x)*window.innerWidth - (1-thumb.x)*window.innerWidth, index.y*window.innerHeight - thumb.y*window.innerHeight);
+                const isPinched = dist < 60;
+
+                // --- BUTTON HOVER LOGIC ---
+                checkButtons(cx, cy);
+
+                // --- DRAWING LOGIC ---
+                if (isPinched && !hoverTarget) {
+                    if (!isDrawing) {
+                        isDrawing = true;
+                        lastX = cx; lastY = cy;
+                    }
+
+                    // Brush Styles
+                    artCtx.lineWidth = (currentMode === 'ERASE') ? 50 : 12;
+                    artCtx.lineCap = "round";
+                    artCtx.lineJoin = "round";
+
+                    if (currentMode === 'RAINBOW') {
+                        hue = (hue + 2) % 360;
+                        artCtx.strokeStyle = `hsl(${hue}, 100%, 50%)`;
+                        artCtx.shadowColor = `hsl(${hue}, 100%, 50%)`;
+                        artCtx.shadowBlur = 15;
+                    } else if (currentMode === 'ERASE') {
+                        artCtx.strokeStyle = '#0a0a0a';
+                        artCtx.shadowBlur = 0;
+                    } else {
+                        artCtx.strokeStyle = buttons.find(b => b.id === currentMode).color;
+                        artCtx.shadowColor = artCtx.strokeStyle;
+                        artCtx.shadowBlur = 15;
+                    }
+
+                    // Paint
+                    artCtx.beginPath();
+                    artCtx.moveTo(lastX, lastY);
+                    artCtx.lineTo(cx, cy);
+                    artCtx.stroke();
+
+                    lastX = cx; lastY = cy;
+                    drawCursor(cx, cy, true, "DRAWING");
+
+                } else {
+                    isDrawing = false;
+                    drawCursor(cx, cy, false, "HOVER");
+                }
+
+            } else {
+                // No hand found
+                statusEl.style.display = 'block';
+                statusEl.innerText = "SHOW HAND TO START";
+            }
+        }
+
+        // --- UI HELPERS ---
+        function drawMenu() {
+            const h = uiCanvas.height;
+            const x = 60; // Left sidebar
+
+            buttons.forEach(btn => {
+                const y = btn.y * h;
+                
+                // Button Circle
+                uiCtx.beginPath();
+                uiCtx.arc(x, y, 35, 0, Math.PI * 2);
+                uiCtx.fillStyle = "#1a1a1a";
+                // If active mode, highlight border
+                uiCtx.strokeStyle = (currentMode === btn.id) ? btn.color : "#444";
+                uiCtx.lineWidth = (currentMode === btn.id) ? 4 : 2;
+                uiCtx.fill();
+                uiCtx.stroke();
+
+                // Icon
+                uiCtx.font = "24px Arial";
+                uiCtx.fillStyle = "#fff";
+                uiCtx.textAlign = "center";
+                uiCtx.textBaseline = "middle";
+                uiCtx.fillText(btn.label, x, y);
+
+                // Loading Ring (if hovering)
+                if (hoverTarget === btn.id) {
+                    uiCtx.beginPath();
+                    uiCtx.arc(x, y, 42, -Math.PI/2, (-Math.PI/2) + (hoverTimer * Math.PI * 2));
+                    uiCtx.strokeStyle = "#fff";
+                    uiCtx.lineWidth = 4;
+                    uiCtx.stroke();
+                }
+            });
+        }
+
+        function checkButtons(mx, my) {
+            const h = uiCanvas.height;
+            const x = 60;
+            let found = false;
+
+            buttons.forEach(btn => {
+                const y = btn.y * h;
+                const dist = Math.hypot(mx - x, my - y);
+                
+                if (dist < 45) { // Hitbox
+                    found = true;
+                    if (hoverTarget !== btn.id) {
+                        hoverTarget = btn.id;
+                        hoverTimer = 0;
+                    }
+                    hoverTimer += 0.05; // Load speed
+                    
+                    if (hoverTimer >= 1.0) {
+                        currentMode = btn.id;
+                        hoverTimer = 0;
+                        hoverTarget = null; // Reset to avoid loop
+                    }
+                }
+            });
+
+            if (!found) {
+                hoverTarget = null;
+                hoverTimer = 0;
+            }
+        }
+
+        function drawCursor(x, y, active, text) {
+            uiCtx.shadowBlur = 0;
+            
+            // Outer Ring
+            uiCtx.beginPath();
+            uiCtx.arc(x, y, 15, 0, Math.PI * 2);
+            uiCtx.strokeStyle = active ? '#00ff00' : '#ff3333'; // Green=Draw, Red=Hover
+            uiCtx.lineWidth = 3;
+            uiCtx.stroke();
+
+            // Label
+            uiCtx.font = "bold 12px Space Grotesk";
+            uiCtx.fillStyle = "white";
+            uiCtx.fillText(text, x + 20, y);
+        }
+
+        // --- INIT ---
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => await hands.send({image: videoElement}),
+            width: 1280, height: 720
+        });
+        camera.start();
+
+    </script>
+</body>
+</html>
